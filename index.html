@@ -49,7 +49,7 @@
 </section>
 
 <section>
-  <h2>4. Indoor Bike Data の記録（20秒×パターン）</h2>
+  <h2>4. Indoor Bike Data の記録（パターンごと）</h2>
   <div class="detail" id="live">（接続すると、ここに現在の値が出ます）</div>
   <p>
     <select id="pattern" style="font-size:1rem;padding:8px;border-radius:8px">
@@ -59,7 +59,14 @@
       <option value="highres-70rpm">ダイヤルで負荷を上げて約70rpm</option>
       <option value="dial-sweep">漕ぎながらダイヤルを最小→最大へ少しずつ回す</option>
     </select>
-    <button id="recBtn">20秒記録</button>
+    <select id="recDur" style="font-size:1rem;padding:8px;border-radius:8px">
+      <option value="20">20秒</option>
+      <option value="60">60秒</option>
+      <option value="120">120秒</option>
+      <option value="300">300秒</option>
+    </select>
+    <button id="recBtn">記録開始</button>
+    <button id="recStopBtn">記録を止める</button>
   </p>
   <span class="detail" id="recStatus">先に「バイク（FTMS）を探す」で接続してください（接続は記録の間つながったままになります）</span>
   <p><button id="recCopyBtn">記録をコピー（JSON）</button> <a href="mediapipe.html">→ S3 カメラ（MediaPipe）のテスト</a></p>
@@ -201,15 +208,17 @@ function showLive(p) {
 }
 function updateRecStatus() {
   const sec = ((performance.now() - rec.t0) / 1000).toFixed(0);
-  document.getElementById('recStatus').textContent = `記録中「${rec.pattern}」 ${sec}/20秒、${rec.samples.length}件`;
+  document.getElementById('recStatus').textContent = `記録中「${rec.pattern}」 ${sec}/${rec.durSec}秒、${rec.samples.length}件（「記録を止める」で途中終了できます）`;
 }
 async function startRec() {
   if (!bleConn) { document.getElementById('recStatus').textContent = '先に「バイク（FTMS）を探す」で接続してください'; return; }
   if (rec.active) return;
   const sel = document.getElementById('pattern');
   rec.pattern = sel.value; rec.samples = []; rec.t0 = performance.now(); rec.active = true;
+  rec.durSec = Number(document.getElementById('recDur').value);
   updateRecStatus();
-  await new Promise(r => setTimeout(r, 20000));
+  await new Promise(r => { rec.stop = r; rec.timer = setTimeout(r, rec.durSec * 1000); });
+  clearTimeout(rec.timer); rec.stop = null;
   rec.active = false;
   const parsed = rec.samples.map(s => {
     const b = new Uint8Array(s.hex.split(' ').map(x => parseInt(x, 16)));
@@ -286,7 +295,7 @@ async function runBle(mode) {
       bleConn = null; rec.active = false;
       log('[BLE] 切断されました'); document.getElementById('recStatus').textContent = '切断されました。もう一度「バイクを探す」を押してください';
     });
-    document.getElementById('recStatus').textContent = '接続中。パターンを選んで「20秒記録」を押してください';
+    document.getElementById('recStatus').textContent = '接続中。パターンと長さを選んで「記録開始」を押してください';
   } catch (e) {
     setRow('ble', 'Web Bluetooth', false, `${step} で失敗 — ${errText(e)}`);
   }
@@ -294,6 +303,7 @@ async function runBle(mode) {
 document.getElementById('bleBtn').onclick = () => runBle('ftms');
 document.getElementById('bleAllBtn').onclick = () => runBle('all');
 document.getElementById('recBtn').onclick = startRec;
+document.getElementById('recStopBtn').onclick = () => { if (rec.active && rec.stop) rec.stop(); };
 document.getElementById('recCopyBtn').onclick = async () => {
   const text = document.getElementById('recOut').textContent;
   try { await navigator.clipboard.writeText(text); document.getElementById('recCopyBtn').textContent = 'コピーしました'; }
