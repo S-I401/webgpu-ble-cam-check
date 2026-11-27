@@ -49,6 +49,24 @@
 </section>
 
 <section>
+  <h2>4. Indoor Bike Data の記録（20秒×パターン）</h2>
+  <div class="detail" id="live">（接続すると、ここに現在の値が出ます）</div>
+  <p>
+    <select id="pattern" style="font-size:1rem;padding:8px;border-radius:8px">
+      <option value="stop">止まっている</option>
+      <option value="60rpm">ゆっくり（約60rpm）</option>
+      <option value="90rpm">速め（約90rpm）</option>
+      <option value="highres-70rpm">ダイヤルで負荷を上げて約70rpm</option>
+      <option value="dial-sweep">漕ぎながらダイヤルを最小→最大へ少しずつ回す</option>
+    </select>
+    <button id="recBtn">20秒記録</button>
+  </p>
+  <span class="detail" id="recStatus">先に「バイク（FTMS）を探す」で接続してください（接続は記録の間つながったままになります）</span>
+  <p><button id="recCopyBtn">記録をコピー（JSON）</button> <a href="mediapipe.html">→ S3 カメラ（MediaPipe）のテスト</a></p>
+  <pre id="recOut"></pre>
+</section>
+
+<section>
   <h2>結果のテキスト</h2>
   <button id="copyBtn">結果をコピー</button>
   <pre id="log"></pre>
@@ -172,8 +190,47 @@ function errText(e) {
 const U = n => `0000${n.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb`;
 const BLE_OPTIONAL = [U(0x1826), U(0x1818), U(0x1816), U(0x180a)];
 
+// ---- 記録（M0の計測・テストデータ用）----
+let bleConn = null;
+const bleInfo = {};
+const rec = { active: false, t0: 0, samples: [], pattern: '', lastParsed: null, results: [] };
+function showLive(p) {
+  if (!p) return;
+  document.getElementById('live').textContent =
+    `ケイデンス ${p.cadenceRpm ?? '-'} rpm / パワー ${p.powerW ?? '-'} W / 速度 ${p.speedKmh ?? '-'} km/h / 負荷 ${p.resistance ?? '-'}`;
+}
+function updateRecStatus() {
+  const sec = ((performance.now() - rec.t0) / 1000).toFixed(0);
+  document.getElementById('recStatus').textContent = `記録中「${rec.pattern}」 ${sec}/20秒、${rec.samples.length}件`;
+}
+async function startRec() {
+  if (!bleConn) { document.getElementById('recStatus').textContent = '先に「バイク（FTMS）を探す」で接続してください'; return; }
+  if (rec.active) return;
+  const sel = document.getElementById('pattern');
+  rec.pattern = sel.value; rec.samples = []; rec.t0 = performance.now(); rec.active = true;
+  updateRecStatus();
+  await new Promise(r => setTimeout(r, 20000));
+  rec.active = false;
+  const parsed = rec.samples.map(s => {
+    const b = new Uint8Array(s.hex.split(' ').map(x => parseInt(x, 16)));
+    return parseIndoorBike(new DataView(b.buffer));
+  });
+  const avg = k => { const v = parsed.map(p => p[k]).filter(x => typeof x === 'number'); return v.length ? (v.reduce((a, b) => a + b, 0) / v.length).toFixed(1) : '-'; };
+  const r = { pattern: rec.pattern, count: rec.samples.length, samples: rec.samples };
+  rec.results = rec.results.filter(x => x.pattern !== r.pattern).concat([r]);
+  log(`[記録] 「${r.pattern}」 ${r.count}件 / 平均 ケイデンス${avg('cadenceRpm')}rpm パワー${avg('powerW')}W 速度${avg('speedKmh')}km/h 負荷${avg('resistance')}`);
+  document.getElementById('recStatus').textContent = `「${r.pattern}」を記録しました（${r.count}件）。次のパターンへ`;
+  document.getElementById('recOut').textContent = JSON.stringify({
+    device: bleConn?.model ?? bleInfo.model, firmware: bleConn?.fw ?? bleInfo.fw,
+    feature_2acc: bleInfo['2acc'], resistanceRange_2ad6: bleInfo['2ad6'], powerRange_2ad8: bleInfo['2ad8'],
+    recordedAt: new Date().toISOString(), userAgent: navigator.userAgent, recordings: rec.results,
+  }, null, 1);
+  const opt = [...sel.options].find(o => o.value === r.pattern); if (opt && !opt.text.startsWith('✓')) opt.text = '✓ ' + opt.text;
+}
+
 async function runBle(mode) {
   if (!hasBle) { setRow('ble', 'Web Bluetooth', false, 'navigator.bluetooth がない'); return; }
+  if (bleConn) { try { bleConn.dev.gatt.disconnect(); } catch {} bleConn = null; }
   let step = 'requestDevice';
   try {
     const opts = mode === 'all'
@@ -191,13 +248,16 @@ async function runBle(mode) {
     log('[BLE] FTMSサービスあり');
     // Feature / 範囲を読む（M0の計測を兼ねる）
     for (const [uuid, name] of [[0x2acc, 'Feature 0x2ACC'], [0x2ad6, 'Resistance Range 0x2AD6'], [0x2ad8, 'Power Range 0x2AD8']]) {
-      try { const c = await ftms.getCharacteristic(U(uuid)); log(`[FTMS] ${name}: ${hex(await c.readValue())}`); }
+      try { const c = await ftms.getCharacteristic(U(uuid)); const h = hex(await c.readValue()); bleInfo[uuid.toString(16)] = h; log(`[FTMS] ${name}: ${h}`); }
       catch (e) { log(`[FTMS] ${name}: 読めない (${errText(e)})`); }
     }
     try {
       const dis = await server.getPrimaryService(U(0x180a));
       for (const [uuid, name] of [[0x2a24, 'Model Number'], [0x2a26, 'Firmware Revision']]) {
-        try { const c = await dis.getCharacteristic(U(uuid)); log(`[DIS] ${name}: ${new TextDecoder().decode(await c.readValue())}`); }
+        try {
+          const c = await dis.getCharacteristic(U(uuid)); const s = new TextDecoder().decode(await c.readValue());
+          log(`[DIS] ${name}: ${s}`); if (uuid === 0x2a24) bleInfo.model = s; else bleInfo.fw = s;
+        }
         catch (e) { log(`[DIS] ${name}: 読めない (${errText(e)})`); }
       }
     } catch (e) { log(`[DIS] サービスなし (${errText(e)})`); }
@@ -206,22 +266,39 @@ async function runBle(mode) {
     let n = 0, last = null;
     ibd.addEventListener('characteristicvaluechanged', ev => {
       n++; const dv = ev.target.value; last = parseIndoorBike(dv);
-      log(`[IBD ${performance.now().toFixed(0)}ms] ${hex(dv)} → ${JSON.stringify(last)}`);
+      const h = hex(dv);
+      if (rec.active) {
+        rec.samples.push({ t: Math.round(performance.now() - rec.t0), hex: h });
+        rec.lastParsed = last;
+        updateRecStatus();
+      } else if (n <= 5) {
+        log(`[IBD ${performance.now().toFixed(0)}ms] ${h} → ${JSON.stringify(last)}`);
+      }
+      showLive(last);
     });
     step = 'startNotifications';
     await ibd.startNotifications();
-    setRow('ble', 'Web Bluetooth', '受信中…', '5秒間 Indoor Bike Data を受け取ります。ペダルを回してください');
+    setRow('ble', 'Web Bluetooth', '受信中…', '5秒間 Indoor Bike Data を受け取ります');
     await new Promise(r => setTimeout(r, 5000));
-    step = 'stopNotifications';
-    try { await ibd.stopNotifications(); } catch (e) { log(`[BLE] stopNotifications失敗 (${errText(e)})`); }
-    dev.gatt.disconnect();
-    setRow('ble', 'Web Bluetooth', n > 0, `${dev.name ?? ''}: 5秒で${n}件受信${last ? ' / 最後の値 ' + JSON.stringify(last) : ''}`);
+    setRow('ble', 'Web Bluetooth', n > 0, `${dev.name ?? ''}: 5秒で${n}件受信${last ? ' / 最後の値 ' + JSON.stringify(last) : ''}（接続したまま。下の「記録」が使えます）`);
+    bleConn = { dev, ibd, fw: bleInfo.fw, model: bleInfo.model };
+    dev.addEventListener('gattserverdisconnected', () => {
+      bleConn = null; rec.active = false;
+      log('[BLE] 切断されました'); document.getElementById('recStatus').textContent = '切断されました。もう一度「バイクを探す」を押してください';
+    });
+    document.getElementById('recStatus').textContent = '接続中。パターンを選んで「20秒記録」を押してください';
   } catch (e) {
     setRow('ble', 'Web Bluetooth', false, `${step} で失敗 — ${errText(e)}`);
   }
 }
 document.getElementById('bleBtn').onclick = () => runBle('ftms');
 document.getElementById('bleAllBtn').onclick = () => runBle('all');
+document.getElementById('recBtn').onclick = startRec;
+document.getElementById('recCopyBtn').onclick = async () => {
+  const text = document.getElementById('recOut').textContent;
+  try { await navigator.clipboard.writeText(text); document.getElementById('recCopyBtn').textContent = 'コピーしました'; }
+  catch { const r = document.createRange(); r.selectNodeContents(document.getElementById('recOut')); getSelection().removeAllRanges(); getSelection().addRange(r); }
+};
 
 document.getElementById('copyBtn').onclick = async () => {
   const text = logLines.join('\n');

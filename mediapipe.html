@@ -1,0 +1,628 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>S3 MediaPipe 検証</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--card:#f3f4f6;--bd:#d0d4da;--ac:#0a6cff;--ok:#1a9d4a;--bad:#d33;--bar:#0a6cff}
+@media (prefers-color-scheme:dark){:root{--bg:#111316;--fg:#e8e8e8;--mut:#9aa0a6;--card:#1c1f24;--bd:#333840;--ac:#5aa0ff;--ok:#3ccf6e;--bad:#ff6b6b;--bar:#5aa0ff}}
+*{box-sizing:border-box}
+body{margin:0;padding:12px 16px calc(24px + env(safe-area-inset-bottom));background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Hiragino Sans",sans-serif;max-width:900px;margin-inline:auto}
+h1{font-size:1.2rem;margin:.2em 0}
+h2{font-size:1rem;margin:0 0 .5em}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;margin:10px 0}
+.row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+button,select{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)}
+button.pri{background:var(--ac);color:#fff;border-color:var(--ac)}
+label{display:inline-flex;gap:6px;align-items:center}
+.mut{color:var(--mut);font-size:.85rem}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px}
+.stat{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:6px 8px}
+.stat b{display:block;font-size:1.25rem;font-variant-numeric:tabular-nums}
+.stage{position:relative}
+#view{width:100%;height:auto;background:#000;border-radius:8px;display:block}
+#gpuCanvas{width:100%;height:120px;border-radius:8px;display:none;background:#000}
+#cam{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0}
+.bar{display:grid;grid-template-columns:110px 1fr 52px;gap:6px;align-items:center;margin:3px 0;font-variant-numeric:tabular-nums}
+.bar .t{height:16px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;overflow:hidden}
+.bar .t i{display:block;height:100%;width:0;background:var(--bar)}
+.badge{display:inline-block;padding:2px 10px;border-radius:12px;font-weight:700;background:var(--bg);border:1px solid var(--bd)}
+.badge.on{background:var(--ok);color:#fff;border-color:var(--ok)}
+#bsList{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:0 12px;font:12px/1.5 ui-monospace,Menlo,monospace}
+#bsList div{display:flex;justify-content:space-between;border-bottom:1px dotted var(--bd)}
+pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.45 ui-monospace,Menlo,monospace}
+#log{max-height:200px;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:6px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-variant-numeric:tabular-nums}
+.err{color:var(--bad)}
+a{color:var(--ac)}
+details summary{cursor:pointer}
+</style>
+</head>
+<body>
+<h1>S3 MediaPipe 検証（顔ブレンドシェイプ＋姿勢）</h1>
+<div class="mut"><a href="index.html">&larr; index.html に戻る</a></div>
+<div class="card mut">
+カメラ映像は端末内でのみ処理され、どこにも送信・保存されません（MediaPipe の wasm とモデルは CDN から取得するだけです）。
+ARKit 顔トラッキング＋Apple Vision 姿勢推定の代替になるか、ブラウザ上の速度と精度を測るためのページです。
+</div>
+
+<div class="card">
+<h2>操作</h2>
+<div class="row">
+  <button id="btnStart" class="pri">カメラ開始</button>
+  <button id="btnStop" disabled>停止</button>
+  <label>デリゲート
+    <select id="selDelegate"><option value="GPU">GPU</option><option value="CPU">CPU</option></select>
+  </label>
+  <label>姿勢モデル
+    <select id="selPose"><option value="lite">lite</option><option value="full">full</option></select>
+  </label>
+</div>
+<div class="row" style="margin-top:6px">
+  <label><input type="checkbox" id="chkFace" checked>顔</label>
+  <label><input type="checkbox" id="chkPose" checked>姿勢</label>
+  <label><input type="checkbox" id="chkGpuLoad">WebGPU負荷</label>
+  <button id="btnReset">統計リセット</button>
+  <button id="btnCalib" disabled>姿勢をニュートラル校正</button>
+</div>
+<div class="mut" id="status">待機中。「カメラ開始」を押してください（HTTPS 必須）。</div>
+</div>
+
+<div class="card">
+<h2>映像・オーバーレイ（鏡像表示）</h2>
+<div class="stage"><canvas id="view" width="16" height="9"></canvas></div>
+<video id="cam" playsinline muted autoplay></video>
+<div class="mut" id="vidInfo" style="margin-top:4px">映像: -</div>
+</div>
+
+<div class="card">
+<h2>性能</h2>
+<div class="stats">
+  <div class="stat">カメラ fps<b id="sCam">-</b></div>
+  <div class="stat">処理 fps（end-to-end）<b id="sProc">-</b></div>
+  <div class="stat">顔 推論 ms (30平均)<b id="sFace">-</b></div>
+  <div class="stat">姿勢 推論 ms (30平均)<b id="sPose">-</b></div>
+  <div class="stat">WebGPU fps<b id="sGpu">-</b></div>
+</div>
+<canvas id="gpuCanvas" width="640" height="240"></canvas>
+<div class="mut" id="gpuInfo"></div>
+</div>
+
+<div class="card">
+<h2>顔</h2>
+<div id="faceBars"></div>
+<div class="row" style="margin-top:6px">
+  <span>ステルス（頬ふくらまし）: <span id="stealth" class="badge">OFF</span></span>
+  <span class="mut">ON: cheekPuff&gt;0.5 が300ms継続 / OFF: &lt;0.3</span>
+</div>
+<div class="kv" style="margin-top:6px">
+  <span>頭 pitch</span><b id="hPitch">-</b>
+  <span>頭 yaw</span><b id="hYaw">-</b>
+  <span>頭 roll</span><b id="hRoll">-</b>
+</div>
+<div class="mut">
+pitch: 正=うなずき（下向き）／yaw: 正=プレイヤーの右を向く／roll: 正=プレイヤーの右に首を傾ける（鏡像視点）。
+</div>
+<details style="margin-top:6px"><summary>ブレンドシェイプ全件 <span id="bsCount" class="mut"></span></summary><div id="bsList"></div></details>
+</div>
+
+<div class="card">
+<h2>姿勢（上半身）</h2>
+<div class="kv">
+  <span>肩ライン roll</span><b id="pRoll">-</b>
+  <span>肩 roll 差分（校正比）</span><b id="pRollD">-</b>
+  <span>体幹 前傾 pitch</span><b id="pPitch">-</b>
+  <span>前傾 差分（校正比）</span><b id="pPitchD">-</b>
+  <span>手首前方 左 (m)</span><b id="pWL">-</b>
+  <span>手首前方 右 (m)</span><b id="pWR">-</b>
+  <span>visibility 肩 L/R</span><b id="pVS">-</b>
+  <span>visibility 肘 L/R</span><b id="pVE">-</b>
+  <span>visibility 手首 L/R</span><b id="pVW">-</b>
+</div>
+<div class="mut">
+roll: 鏡像（プレイヤー視点）で右肩が下がると正。2D正規化座標（アスペクト比補正済み）の atan2。<br>
+手首前方 = shoulder.z - wrist.z（worldLandmarks, メートル）。MediaPipe の world z は腰中点原点で「小さいほどカメラに近い」ため、正=手首が肩よりカメラ側（前方）。<br>
+体幹前傾 pitch: world 座標の肩中点→腰中点ベクトルから atan2(hip.z - shoulder.z, hip.y - shoulder.y)。正=カメラ側へ前傾（腰は画面外でも推定値）。
+</div>
+</div>
+
+<div class="card">
+<h2>結果</h2>
+<div class="row"><button id="btnCopy">結果をコピー</button><span class="mut" id="copyMsg"></span></div>
+<h2 style="margin-top:10px">ログ</h2>
+<div id="log"><pre id="logPre"></pre></div>
+</div>
+
+<script type="module">
+const VER = "1.2.3";
+const BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
+const WASM_DIR = `${BASE}/wasm`;
+const MODELS = {
+  face: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+  lite: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task",
+  full: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task",
+};
+const $ = (id) => document.getElementById(id);
+const logPre = $("logPre");
+const errors = [];
+
+function str(e) {
+  try {
+    if (e instanceof Error) return `${e.name}: ${e.message}`;
+    let s = ""; try { s = String(e); } catch (_) { s = "(String失敗)"; }
+    let j = ""; try { j = JSON.stringify(e); } catch (_) {}
+    const name = e && e.name ? e.name : "", msg = e && e.message ? e.message : "";
+    return [name && "name=" + name, msg && "message=" + msg, "String=" + s, j && j !== "{}" && "json=" + j].filter(Boolean).join(" | ");
+  } catch (_) { return "(エラー文字列化に失敗)"; }
+}
+function log(m, isErr) {
+  const t = new Date().toLocaleTimeString();
+  logPre.textContent += `[${t}] ${isErr ? "ERR " : ""}${m}\n`;
+  if (logPre.textContent.length > 20000) logPre.textContent = logPre.textContent.slice(-15000);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+function logErr(ctx, e) { const s = `${ctx}: ${str(e)}`; errors.push(s); log(s, true); }
+window.addEventListener("error", (ev) => logErr("window.onerror", ev.error ?? ev.message));
+window.addEventListener("unhandledrejection", (ev) => logErr("unhandledrejection", ev.reason));
+
+// ---- state ----
+let vision = null;           // module namespace
+let fileset = null;
+let faceLm = null, poseLm = null;
+let stream = null;
+let running = false;
+let recreating = false;
+let loopToken = 0;
+let rvfcId = 0, rafId = 0;
+const video = $("cam");
+const view = $("view");
+const vctx = view.getContext("2d");
+
+const ring = (n) => ({ a: [], n, push(v) { this.a.push(v); if (this.a.length > this.n) this.a.shift(); }, avg() { return this.a.length ? this.a.reduce((x, y) => x + y, 0) / this.a.length : NaN; } });
+let faceMs = ring(30), poseMs = ring(30);
+let tot = null;
+function resetStats() {
+  faceMs = ring(30); poseMs = ring(30);
+  tot = { faceSum: 0, faceN: 0, poseSum: 0, poseN: 0, camSum: 0, camN: 0, procSum: 0, procN: 0, gpuSum: 0, gpuN: 0,
+          cheekMax: null, rollMin: Infinity, rollMax: -Infinity, hrollMin: Infinity, hrollMax: -Infinity };
+}
+resetStats();
+
+// ---- UI helpers ----
+const fmt = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : "-");
+const KEY_BARS = ["cheekPuff", "jawOpen", "browDownLeft", "browDownRight", "eyeSquintLeft", "eyeSquintRight", "mouthPucker"];
+const barEls = {};
+for (const k of KEY_BARS) {
+  const d = document.createElement("div");
+  d.className = "bar";
+  d.innerHTML = `<span>${k}</span><div class="t"><i></i></div><b>-</b>`;
+  $("faceBars").appendChild(d);
+  barEls[k] = { fill: d.querySelector("i"), val: d.querySelector("b") };
+}
+$("btnReset").onclick = () => { resetStats(); log("統計をリセット"); };
+
+// ---- init MediaPipe ----
+async function loadVision() {
+  if (vision) return;
+  log(`@mediapipe/tasks-vision@${VER} を読み込み中`);
+  vision = await import(`${BASE}/vision_bundle.mjs`);
+  fileset = await vision.FilesetResolver.forVisionTasks(WASM_DIR);
+  log("wasm fileset OK");
+}
+async function createTasks() {
+  recreating = true;
+  const delegate = $("selDelegate").value;
+  const poseKey = $("selPose").value;
+  try {
+    for (const t of [faceLm, poseLm]) { try { t && t.close(); } catch (e) { logErr("close", e); } }
+    faceLm = poseLm = null;
+    await loadVision();
+    $("status").textContent = `モデル作成中 (delegate=${delegate}, pose=${poseKey})...`;
+    if ($("chkFace").checked) {
+      const t0 = performance.now();
+      try {
+        faceLm = await vision.FaceLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MODELS.face, delegate },
+          runningMode: "VIDEO", numFaces: 1,
+          outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
+        });
+        log(`FaceLandmarker 作成 ${fmt(performance.now() - t0, 0)}ms (${delegate})`);
+      } catch (e) { logErr(`FaceLandmarker作成(${delegate})`, e); }
+    }
+    if ($("chkPose").checked) {
+      const t0 = performance.now();
+      try {
+        poseLm = await vision.PoseLandmarker.createFromOptions(fileset, {
+          baseOptions: { modelAssetPath: MODELS[poseKey], delegate },
+          runningMode: "VIDEO", numPoses: 1,
+        });
+        log(`PoseLandmarker(${poseKey}) 作成 ${fmt(performance.now() - t0, 0)}ms (${delegate})`);
+      } catch (e) { logErr(`PoseLandmarker作成(${delegate}/${poseKey})`, e); }
+    }
+    resetStats();
+    $("status").textContent = `稼働中 delegate=${delegate} pose=${poseKey} face=${faceLm ? "ON" : "OFF"} pose=${poseLm ? "ON" : "OFF"}`;
+  } catch (e) {
+    logErr("タスク作成", e);
+    $("status").textContent = "タスク作成に失敗（ログ参照）";
+  } finally { recreating = false; }
+}
+let recreateTimer = 0;
+function scheduleRecreate() {
+  if (!running) return;
+  clearTimeout(recreateTimer);
+  recreateTimer = setTimeout(createTasks, 100);
+}
+for (const id of ["selDelegate", "selPose", "chkFace", "chkPose"]) $(id).addEventListener("change", scheduleRecreate);
+
+// ---- camera ----
+$("btnStart").onclick = async () => {
+  if (running) return;
+  $("btnStart").disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+    });
+    video.srcObject = stream;
+    await video.play();
+    await new Promise((r) => { if (video.videoWidth) r(); else video.onloadedmetadata = () => r(); });
+    const tr = stream.getVideoTracks()[0];
+    try { log("track settings: " + JSON.stringify(tr.getSettings())); } catch (_) {}
+    running = true;
+    $("btnStop").disabled = false; $("btnCalib").disabled = false;
+    updateVidInfo();
+    await createTasks();
+    startLoop();
+  } catch (e) {
+    logErr("カメラ開始", e);
+    $("status").textContent = "カメラ開始に失敗: " + str(e);
+    $("btnStart").disabled = false;
+    running = false;
+  }
+};
+$("btnStop").onclick = stopAll;
+function stopAll() {
+  running = false; loopToken++;
+  try { video.cancelVideoFrameCallback && video.cancelVideoFrameCallback(rvfcId); } catch (_) {}
+  cancelAnimationFrame(rafId);
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = null; video.srcObject = null;
+  for (const t of [faceLm, poseLm]) { try { t && t.close(); } catch (_) {} }
+  faceLm = poseLm = null;
+  $("btnStart").disabled = false; $("btnStop").disabled = true; $("btnCalib").disabled = true;
+  $("status").textContent = "停止";
+}
+function orient() {
+  const so = screen.orientation && screen.orientation.type;
+  return `${innerWidth}x${innerHeight} ${innerWidth >= innerHeight ? "landscape" : "portrait"}${so ? " (" + so + ")" : ""}`;
+}
+function updateVidInfo() {
+  $("vidInfo").textContent = `映像: ${video.videoWidth}x${video.videoHeight} / ウィンドウ: ${orient()}`;
+}
+addEventListener("resize", updateVidInfo);
+addEventListener("orientationchange", () => setTimeout(updateVidInfo, 300));
+
+// ---- math ----
+const RAD = 180 / Math.PI;
+// facialTransformationMatrixes[0].data: column-major 4x4, rotation R[r][c] = data[c*4 + r].
+// Camera-space (unmirrored): +x = camera right (= player's left), +y = up, +z = toward viewer/camera.
+// Columns are normalised (matrix includes scale). Decomposition R = Ry(yaw) * Rx(pitch) * Rz(roll):
+//   pitch = asin(-R12), yaw = atan2(R02, R22), roll = atan2(R10, R11)
+// Then converted to player-view: pitch + = nod down, yaw + = player turns to own right (yaw = -yaw_cam), roll + = tilt to player's right.
+function eulerFromMatrix(d) {
+  if (!d || d.length < 16) return null;
+  const R = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (let c = 0; c < 3; c++) {
+    const len = Math.hypot(d[c * 4], d[c * 4 + 1], d[c * 4 + 2]) || 1;
+    for (let r = 0; r < 3; r++) R[r][c] = d[c * 4 + r] / len;
+  }
+  const pitch = Math.asin(Math.max(-1, Math.min(1, -R[1][2])));
+  const yaw = Math.atan2(R[0][2], R[2][2]);
+  const roll = Math.atan2(R[1][0], R[1][1]);
+  return { pitch: pitch * RAD, yaw: -yaw * RAD, roll: roll * RAD };
+}
+// Shoulder roll in player (mirrored) view. Image x is unmirrored: x' = 1 - x. Left shoulder (11) appears left in the mirrored view.
+function shoulderRoll(lm, w, h) {
+  const L = lm[11], R = lm[12];
+  const dx = ((1 - R.x) - (1 - L.x)) * w;
+  const dy = (R.y - L.y) * h; // y down: right shoulder lower => positive
+  return Math.atan2(dy, dx) * RAD;
+}
+function torsoPitch(wl) {
+  const sy = (wl[11].y + wl[12].y) / 2, sz = (wl[11].z + wl[12].z) / 2;
+  const hy = (wl[23].y + wl[24].y) / 2, hz = (wl[23].z + wl[24].z) / 2;
+  return Math.atan2(hz - sz, hy - sy) * RAD;
+}
+
+// ---- state for readout ----
+let stealthOn = false, stealthSince = 0;
+let calib = null, lastRoll = NaN, lastPitch = NaN;
+$("btnCalib").onclick = () => {
+  if (Number.isFinite(lastRoll)) { calib = { roll: lastRoll, pitch: lastPitch }; log(`校正: roll=${fmt(lastRoll)} pitch=${fmt(lastPitch)}`); }
+  else log("姿勢が未検出のため校正できません");
+};
+let bsListBuilt = false, bsRows = {}, bsCheekSeen = null;
+let uiLast = 0;
+let lastFace = null, lastPoseOut = null; // for throttled UI
+let lastBS = null;
+
+// ---- loop ----
+let camFrames = 0, camT0 = performance.now(), camFps = NaN;
+let procFrames = 0, procT0 = performance.now(), procFps = NaN;
+let lastPresented = -1, lastVideoTime = -1;
+
+function startLoop() {
+  const token = ++loopToken;
+  const useRvfc = typeof video.requestVideoFrameCallback === "function";
+  log(useRvfc ? "requestVideoFrameCallback を使用" : "rAF フォールバックを使用");
+  const tick = (now, meta) => {
+    if (token !== loopToken || !running) return;
+    try {
+      let isNew = true;
+      if (meta && typeof meta.presentedFrames === "number") {
+        if (lastPresented >= 0) camFrames += meta.presentedFrames - lastPresented; else camFrames += 1;
+        lastPresented = meta.presentedFrames;
+      } else {
+        isNew = video.currentTime !== lastVideoTime;
+        lastVideoTime = video.currentTime;
+        if (isNew) camFrames++;
+      }
+      if (isNew && !recreating && video.videoWidth) processFrame();
+    } catch (e) { logErr("frame", e); }
+    const t = performance.now();
+    if (t - camT0 >= 1000) {
+      camFps = camFrames * 1000 / (t - camT0); camFrames = 0; camT0 = t;
+      if (Number.isFinite(camFps)) { tot.camSum += camFps; tot.camN++; }
+    }
+    if (useRvfc) rvfcId = video.requestVideoFrameCallback(tick); else rafId = requestAnimationFrame(tick);
+  };
+  if (useRvfc) rvfcId = video.requestVideoFrameCallback(tick); else rafId = requestAnimationFrame((n) => tick(n, null));
+}
+
+function processFrame() {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (view.width !== w || view.height !== h) { view.width = w; view.height = h; updateVidInfo(); }
+  const ts = performance.now();
+  let faceRes = null, poseRes = null;
+  if (faceLm) {
+    const t0 = performance.now();
+    try { faceRes = faceLm.detectForVideo(video, ts); } catch (e) { logErr("face.detectForVideo", e); }
+    const dt = performance.now() - t0; faceMs.push(dt); tot.faceSum += dt; tot.faceN++;
+  }
+  if (poseLm) {
+    const t0 = performance.now();
+    // timestamps are per-task, so reusing ts is fine; add epsilon-free monotonic guard
+    try { poseRes = poseLm.detectForVideo(video, ts); } catch (e) { logErr("pose.detectForVideo", e); }
+    const dt = performance.now() - t0; poseMs.push(dt); tot.poseSum += dt; tot.poseN++;
+  }
+  // draw
+  vctx.save();
+  vctx.translate(w, 0); vctx.scale(-1, 1);
+  vctx.drawImage(video, 0, 0, w, h);
+  vctx.restore();
+  const X = (x) => (1 - x) * w, Y = (y) => y * h;
+  const lw = Math.max(2, w / 400);
+  if (faceRes && faceRes.faceLandmarks && faceRes.faceLandmarks[0]) {
+    const lm = faceRes.faceLandmarks[0];
+    vctx.strokeStyle = "#00e5ff"; vctx.lineWidth = lw;
+    const oval = vision.FaceLandmarker.FACE_LANDMARKS_FACE_OVAL || [];
+    vctx.beginPath();
+    for (const c of oval) { const a = lm[c.start], b = lm[c.end]; if (a && b) { vctx.moveTo(X(a.x), Y(a.y)); vctx.lineTo(X(b.x), Y(b.y)); } }
+    vctx.stroke();
+    vctx.fillStyle = "#ffeb3b";
+    for (const i of [1, 13, 14, 61, 291, 33, 263, 105, 334]) { const p = lm[i]; if (p) { vctx.beginPath(); vctx.arc(X(p.x), Y(p.y), lw * 1.5, 0, 7); vctx.fill(); } }
+  }
+  let poseOut = null;
+  if (poseRes && poseRes.landmarks && poseRes.landmarks[0]) {
+    const lm = poseRes.landmarks[0];
+    vctx.strokeStyle = "#76ff03"; vctx.lineWidth = lw * 1.5;
+    vctx.beginPath();
+    for (const [a, b] of [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16]]) { vctx.moveTo(X(lm[a].x), Y(lm[a].y)); vctx.lineTo(X(lm[b].x), Y(lm[b].y)); }
+    vctx.stroke();
+    vctx.fillStyle = "#ff4081";
+    for (const i of [0, 11, 12, 13, 14, 15, 16]) { vctx.beginPath(); vctx.arc(X(lm[i].x), Y(lm[i].y), lw * 2, 0, 7); vctx.fill(); }
+    poseOut = { lm, wl: poseRes.worldLandmarks && poseRes.worldLandmarks[0], w, h };
+  }
+  // data
+  if (faceRes) {
+    const cats = faceRes.faceBlendshapes && faceRes.faceBlendshapes[0] && faceRes.faceBlendshapes[0].categories;
+    const m = faceRes.facialTransformationMatrixes && faceRes.facialTransformationMatrixes[0];
+    const eu = m ? eulerFromMatrix(m.data) : null;
+    if (eu) { tot.hrollMin = Math.min(tot.hrollMin, eu.roll); tot.hrollMax = Math.max(tot.hrollMax, eu.roll); }
+    let map = null;
+    if (cats) {
+      map = {};
+      for (const c of cats) map[c.categoryName] = c.score;
+      if (map.cheekPuff !== undefined) { bsCheekSeen = true; if (tot.cheekMax === null || map.cheekPuff > tot.cheekMax) tot.cheekMax = map.cheekPuff; }
+      else if (bsCheekSeen === null) bsCheekSeen = false;
+      // stealth hysteresis
+      const cp = map.cheekPuff ?? 0, now = performance.now();
+      if (!stealthOn) {
+        if (cp > 0.5) { if (!stealthSince) stealthSince = now; if (now - stealthSince >= 300) { stealthOn = true; stealthSince = 0; } }
+        else stealthSince = 0;
+      } else if (cp < 0.3) { stealthOn = false; stealthSince = 0; }
+    }
+    lastFace = { cats, map, eu };
+  } else if (faceLm) lastFace = { cats: null, map: null, eu: null };
+  else lastFace = null;
+  if (poseOut) {
+    const { lm, wl, w: pw, h: ph } = poseOut;
+    const roll = shoulderRoll(lm, pw, ph);
+    const pitch = wl ? torsoPitch(wl) : NaN;
+    lastRoll = roll; lastPitch = pitch;
+    tot.rollMin = Math.min(tot.rollMin, roll); tot.rollMax = Math.max(tot.rollMax, roll);
+    lastPoseOut = { lm, wl, roll, pitch };
+  } else lastPoseOut = null;
+
+  procFrames++;
+  const t = performance.now();
+  if (t - procT0 >= 1000) {
+    procFps = procFrames * 1000 / (t - procT0); procFrames = 0; procT0 = t;
+    tot.procSum += procFps; tot.procN++;
+  }
+  if (t - uiLast > 150) { uiLast = t; renderUI(); }
+}
+
+function renderUI() {
+  $("sCam").textContent = fmt(camFps);
+  $("sProc").textContent = fmt(procFps);
+  $("sFace").textContent = faceLm ? fmt(faceMs.avg(), 1) : "OFF";
+  $("sPose").textContent = poseLm ? fmt(poseMs.avg(), 1) : "OFF";
+  // face
+  const f = lastFace;
+  for (const k of KEY_BARS) {
+    const v = f && f.map ? f.map[k] : undefined;
+    const e = barEls[k];
+    if (v === undefined) { e.fill.style.width = "0"; e.val.textContent = (k === "cheekPuff" && f && f.map) ? "なし" : "-"; }
+    else { e.fill.style.width = (Math.max(0, Math.min(1, v)) * 100).toFixed(0) + "%"; e.val.textContent = v.toFixed(2); }
+  }
+  if (f && f.map && f.map.cheekPuff === undefined) $("faceBars").firstChild.querySelector("span").textContent = "cheekPuff なし";
+  else if ($("faceBars").firstChild) $("faceBars").firstChild.querySelector("span").textContent = "cheekPuff";
+  const sb = $("stealth"); sb.textContent = stealthOn ? "ON" : "OFF"; sb.className = "badge" + (stealthOn ? " on" : "");
+  $("hPitch").textContent = f && f.eu ? fmt(f.eu.pitch) + "°" : "-";
+  $("hYaw").textContent = f && f.eu ? fmt(f.eu.yaw) + "°" : "-";
+  $("hRoll").textContent = f && f.eu ? fmt(f.eu.roll) + "°" : "-";
+  if (f && f.cats) {
+    if (!bsListBuilt) {
+      const box = $("bsList"); box.textContent = "";
+      for (const c of f.cats) { const d = document.createElement("div"); d.innerHTML = `<span></span><b></b>`; d.firstChild.textContent = c.categoryName; box.appendChild(d); bsRows[c.categoryName] = d.lastChild; }
+      $("bsCount").textContent = `(${f.cats.length}件)`; bsListBuilt = true;
+    }
+    for (const c of f.cats) { const el = bsRows[c.categoryName]; if (el) el.textContent = c.score.toFixed(3); }
+  }
+  // pose
+  const p = lastPoseOut;
+  if (p) {
+    $("pRoll").textContent = fmt(p.roll) + "°";
+    $("pRollD").textContent = calib ? fmt(p.roll - calib.roll) + "°" : "(未校正)";
+    $("pPitch").textContent = fmt(p.pitch) + "°";
+    $("pPitchD").textContent = calib ? fmt(p.pitch - calib.pitch) + "°" : "(未校正)";
+    const v = (i) => (p.lm[i].visibility ?? NaN).toFixed(2);
+    $("pVS").textContent = `${v(11)} / ${v(12)}`;
+    $("pVE").textContent = `${v(13)} / ${v(14)}`;
+    $("pVW").textContent = `${v(15)} / ${v(16)}`;
+    if (p.wl) {
+      $("pWL").textContent = (p.wl[11].z - p.wl[15].z).toFixed(3);
+      $("pWR").textContent = (p.wl[12].z - p.wl[16].z).toFixed(3);
+    }
+  } else for (const id of ["pRoll", "pRollD", "pPitch", "pPitchD", "pWL", "pWR", "pVS", "pVE", "pVW"]) $(id).textContent = "-";
+}
+
+// ---- WebGPU load ----
+const gpuCanvas = $("gpuCanvas");
+let gpuState = null, gpuRaf = 0, gpuFrames = 0, gpuT0 = performance.now(), gpuFps = NaN;
+async function startGpuLoad() {
+  try {
+    if (!navigator.gpu) { $("gpuInfo").textContent = "navigator.gpu が無い（WebGPU 非対応）"; log("WebGPU 非対応", true); $("chkGpuLoad").checked = false; return; }
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error("requestAdapter が null");
+    const device = await adapter.requestDevice();
+    const ctx = gpuCanvas.getContext("webgpu");
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format, alphaMode: "opaque" });
+    const code = `
+struct U { t: f32, w: f32, h: f32, pad: f32 };
+@group(0) @binding(0) var<uniform> u: U;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  var p = array<vec2f,3>(vec2f(-1.,-1.), vec2f(3.,-1.), vec2f(-1.,3.));
+  return vec4f(p[i], 0., 1.);
+}
+fn hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1,311.7))) * 43758.5453); }
+fn noise(p: vec2f) -> f32 {
+  let i = floor(p); let f = fract(p); let s = f*f*(3.-2.*f);
+  return mix(mix(hash(i), hash(i+vec2f(1.,0.)), s.x), mix(hash(i+vec2f(0.,1.)), hash(i+vec2f(1.,1.)), s.x), s.y);
+}
+@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  var p = pos.xy / vec2f(u.w, u.h) * 4.0;
+  var acc = 0.0; var a = 0.5;
+  for (var o = 0; o < 24; o++) {
+    for (var k = 0; k < 6; k++) {
+      p = p * 1.7 + vec2f(sin(u.t + f32(k)), cos(u.t * 0.7 + f32(o)));
+      acc += a * noise(p);
+    }
+    a *= 0.93;
+  }
+  let c = 0.5 + 0.5 * cos(vec3f(acc, acc * 1.3, acc * 1.7) + u.t);
+  return vec4f(c, 1.0);
+}`;
+    const mod = device.createShaderModule({ code });
+    const pipe = device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: mod, entryPoint: "vs" },
+      fragment: { module: mod, entryPoint: "fs", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+    });
+    const ub = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bg = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: ub } }] });
+    gpuCanvas.style.display = "block";
+    gpuState = { device, ctx, pipe, ub, bg, on: true };
+    device.lost.then((i) => { logErr("WebGPU device lost", i && i.message || i); });
+    $("gpuInfo").textContent = `WebGPU 負荷中 (${gpuCanvas.width}x${gpuCanvas.height}, ${format})。MediaPipe 側は WebGPU を使っていません。`;
+    log("WebGPU 負荷開始");
+    const frame = (t) => {
+      if (!gpuState || !gpuState.on) return;
+      try {
+        device.queue.writeBuffer(ub, 0, new Float32Array([t / 1000, gpuCanvas.width, gpuCanvas.height, 0]));
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
+        pass.setPipeline(pipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+        device.queue.submit([enc.finish()]);
+      } catch (e) { logErr("WebGPU frame", e); stopGpuLoad(); return; }
+      gpuFrames++;
+      const n = performance.now();
+      if (n - gpuT0 >= 1000) { gpuFps = gpuFrames * 1000 / (n - gpuT0); gpuFrames = 0; gpuT0 = n; $("sGpu").textContent = fmt(gpuFps); if (tot) { tot.gpuSum += gpuFps; tot.gpuN++; } }
+      gpuRaf = requestAnimationFrame(frame);
+    };
+    gpuRaf = requestAnimationFrame(frame);
+  } catch (e) {
+    logErr("WebGPU 開始", e);
+    $("gpuInfo").textContent = "WebGPU 開始失敗: " + str(e);
+    $("chkGpuLoad").checked = false;
+    gpuState = null;
+  }
+}
+function stopGpuLoad() {
+  if (gpuState) { gpuState.on = false; try { gpuState.device.destroy(); } catch (_) {} }
+  gpuState = null; cancelAnimationFrame(gpuRaf);
+  gpuCanvas.style.display = "none"; $("sGpu").textContent = "-"; $("gpuInfo").textContent = ""; gpuFps = NaN;
+  log("WebGPU 負荷停止");
+}
+$("chkGpuLoad").addEventListener("change", () => { if ($("chkGpuLoad").checked) startGpuLoad(); else stopGpuLoad(); });
+
+// ---- copy ----
+function summary() {
+  const a = (s, n) => (n ? (s / n).toFixed(1) : "-");
+  const range = (lo, hi) => (Number.isFinite(lo) && Number.isFinite(hi) ? `${lo.toFixed(1)} .. ${hi.toFixed(1)}` : "-");
+  const L = [];
+  L.push("=== S3 MediaPipe 検証結果 ===");
+  L.push("時刻: " + new Date().toISOString());
+  L.push("UA: " + navigator.userAgent);
+  L.push(`mediapipe tasks-vision: ${VER}`);
+  L.push(`delegate: ${$("selDelegate").value} / pose model: ${$("selPose").value} / face: ${faceLm ? "ON" : "OFF"} / pose: ${poseLm ? "ON" : "OFF"}`);
+  L.push(`映像: ${video.videoWidth}x${video.videoHeight} / ウィンドウ: ${orient()}`);
+  L.push(`WebGPU: ${navigator.gpu ? "あり" : "なし"} / 負荷: ${gpuState ? "ON" : "OFF"}`);
+  L.push(`平均(全期間): cam fps=${a(tot.camSum, tot.camN)} / face ms=${tot.faceN ? (tot.faceSum / tot.faceN).toFixed(1) : "-"} / pose ms=${tot.poseN ? (tot.poseSum / tot.poseN).toFixed(1) : "-"} / 処理 fps=${a(tot.procSum, tot.procN)}` + (tot.gpuN ? ` / WebGPU fps=${a(tot.gpuSum, tot.gpuN)}` : ""));
+  L.push(`直近30: face ms=${fmt(faceMs.avg())} / pose ms=${fmt(poseMs.avg())}`);
+  L.push(`cheekPuff: ${bsCheekSeen === false ? "出力に存在しない" : bsCheekSeen ? "存在" : "未取得"} / 最大値=${tot.cheekMax === null ? "-" : tot.cheekMax.toFixed(3)} / ステルス現在=${stealthOn ? "ON" : "OFF"}`);
+  L.push(`肩 roll 範囲(deg): ${range(tot.rollMin, tot.rollMax)} / 頭 roll 範囲(deg): ${range(tot.hrollMin, tot.hrollMax)}`);
+  L.push(`エラー(${errors.length}): ` + (errors.length ? "\n  " + errors.slice(-20).join("\n  ") : "なし"));
+  return L.join("\n");
+}
+$("btnCopy").onclick = async () => {
+  const s = summary();
+  try { await navigator.clipboard.writeText(s); $("copyMsg").textContent = "コピーしました"; }
+  catch (e) {
+    logErr("clipboard", e);
+    const ta = document.createElement("textarea"); ta.value = s; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); $("copyMsg").textContent = "コピーしました(fallback)"; } catch (e2) { $("copyMsg").textContent = "コピー失敗。ログ欄に出力しました"; }
+    ta.remove();
+  }
+  log("\n" + s);
+};
+
+log("ページ読み込み完了。UA: " + navigator.userAgent);
+log(`mediaDevices=${!!navigator.mediaDevices} rVFC=${typeof HTMLVideoElement.prototype.requestVideoFrameCallback === "function"} WebGPU=${!!navigator.gpu} secure=${window.isSecureContext}`);
+</script>
+</body>
+</html>
