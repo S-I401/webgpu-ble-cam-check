@@ -37,6 +37,9 @@ pre{margin:0;white-space:pre-wrap;word-break:break-all;font:12px/1.45 ui-monospa
 .err{color:var(--bad)}
 a{color:var(--ac)}
 details summary{cursor:pointer}
+.metgrid{display:grid;grid-template-columns:auto 1fr 1fr 1fr;gap:2px 10px;font-variant-numeric:tabular-nums;font-size:.9rem}
+.metgrid .hd{color:var(--mut);font-size:.8rem}
+#sldCw{width:140px}
 </style>
 </head>
 <body>
@@ -104,6 +107,21 @@ ARKit 顔トラッキング＋Apple Vision 姿勢推定の代替になるか、�
 <div class="mut">
 pitch: 正=うなずき（下向き）／yaw: 正=プレイヤーの右を向く／roll: 正=プレイヤーの右に首を傾ける（鏡像視点）。
 </div>
+<h2 style="margin-top:10px">頬ふくらまし代替の検証（ランドマーク）</h2>
+<div class="mut">幅は x*映像幅, y*映像高 で距離計算し、目間距離(33-263)で割った比。「中立を記録」後に 値/中立 の比を表示。cheekW1=234-454, cheekW2=50-280, mouthW=61-291, lipGap=13-14。</div>
+<div id="metRows" class="metgrid"></div>
+<div class="row" style="margin-top:6px">
+  <span>候補ステルス（cheekW1比）: <span id="stealth2" class="badge">OFF</span></span>
+  <label>閾値 <input type="range" id="sldCw" min="1.00" max="1.15" step="0.005" value="1.04"> <b id="sldCwVal">1.040</b></label>
+</div>
+<div class="mut">ON: cheekW1/中立 &gt; 閾値 が300ms継続 / OFF: &lt; 閾値-0.015</div>
+<div class="row" style="margin-top:6px">
+  <button id="btnGest" class="pri">ジェスチャー計測</button>
+  <button id="btnResetMax">最大値をリセット</button>
+  <b id="gestMsg"></b>
+</div>
+<div class="mut" id="neutMsg">中立: 未記録（「姿勢をニュートラル校正」ボタンで姿勢＋顔の中立を記録）</div>
+<details style="margin-top:6px"><summary>ブレンドシェイプ 上位15（max - 中立）</summary><pre id="topBs"></pre></details>
 <details style="margin-top:6px"><summary>ブレンドシェイプ全件 <span id="bsCount" class="mut"></span></summary><div id="bsList"></div></details>
 </div>
 
@@ -341,6 +359,149 @@ let calib = null, lastRoll = NaN, lastPitch = NaN;
 $("btnCalib").onclick = () => {
   if (Number.isFinite(lastRoll)) { calib = { roll: lastRoll, pitch: lastPitch }; log(`校正: roll=${fmt(lastRoll)} pitch=${fmt(lastPitch)}`); }
   else log("姿勢が未検出のため校正できません");
+  // face neutral: all blendshapes (current frame) + landmark metrics (mean of last ~15 frames)
+  if (lastFace && lastFace.map) { bsNeutral = { ...lastFace.map }; log("顔の中立（ブレンドシェイプ）を記録"); }
+  if (mHist.length) {
+    const nm = {};
+    for (const k of MET_KEYS) nm[k] = mHist.reduce((s, m) => s + m[k], 0) / mHist.length;
+    setMetNeutral(nm);
+  }
+};
+
+// ---- face landmark metrics / candidate stealth detector ----
+const MET_KEYS = ["cheekW1", "cheekW2", "mouthW", "lipGap"];
+const MET_LABEL = { cheekW1: "cheekW1 (234-454)", cheekW2: "cheekW2 (50-280)", mouthW: "mouthW (61-291)", lipGap: "lipGap (13-14)" };
+let bsMax = {}, bsNeutral = null;
+let mHist = [], mNeutral = null, mCur = null, mRatio = null, mMaxRatio = {};
+let stealth2On = false, stealth2Since = 0;
+const metEls = {};
+{
+  const box = $("metRows");
+  const hd = (t) => { const s = document.createElement("span"); s.className = "hd"; s.textContent = t; box.appendChild(s); };
+  hd("指標"); hd("現在値"); hd("比(現在/中立)"); hd("最大比");
+  for (const k of MET_KEYS) {
+    const n = document.createElement("span"); n.textContent = MET_LABEL[k]; box.appendChild(n);
+    const a = document.createElement("b"), b = document.createElement("b"), c = document.createElement("b");
+    a.textContent = b.textContent = c.textContent = "-";
+    box.appendChild(a); box.appendChild(b); box.appendChild(c);
+    metEls[k] = { v: a, r: b, m: c };
+  }
+}
+function faceMetrics(lm, w, h) {
+  const d = (i, j) => Math.hypot((lm[i].x - lm[j].x) * w, (lm[i].y - lm[j].y) * h);
+  if (lm.length < 455) return null;
+  const iod = d(33, 263);
+  if (!(iod > 0)) return null;
+  return { cheekW1: d(234, 454) / iod, cheekW2: d(50, 280) / iod, mouthW: d(61, 291) / iod, lipGap: d(13, 14) / iod };
+}
+function setMetNeutral(nm) {
+  mNeutral = nm; mMaxRatio = {};
+  $("neutMsg").textContent = "中立: 記録済み " + MET_KEYS.map((k) => `${k}=${nm[k].toFixed(3)}`).join(" ");
+  log("顔の中立（ランドマーク指標）を記録: " + MET_KEYS.map((k) => `${k}=${nm[k].toFixed(3)}`).join(" "));
+}
+function updateMetrics(met) {
+  mCur = met;
+  mHist.push(met); if (mHist.length > 15) mHist.shift();
+  const th = parseFloat($("sldCw").value);
+  const now = performance.now();
+  if (!mNeutral) { mRatio = null; stealth2On = false; stealth2Since = 0; return; }
+  mRatio = {};
+  for (const k of MET_KEYS) {
+    const r = mNeutral[k] > 0 ? met[k] / mNeutral[k] : NaN;
+    mRatio[k] = r;
+    if (Number.isFinite(r) && (mMaxRatio[k] === undefined || r > mMaxRatio[k])) mMaxRatio[k] = r;
+  }
+  const r = mRatio.cheekW1;
+  if (!stealth2On) {
+    if (r > th) { if (!stealth2Since) stealth2Since = now; if (now - stealth2Since >= 300) { stealth2On = true; stealth2Since = 0; } }
+    else stealth2Since = 0;
+  } else if (r < th - 0.015) { stealth2On = false; stealth2Since = 0; }
+}
+$("sldCw").addEventListener("input", () => { $("sldCwVal").textContent = parseFloat($("sldCw").value).toFixed(3); });
+$("btnResetMax").onclick = () => { bsMax = {}; mMaxRatio = {}; log("最大値をリセット（中立は保持）"); };
+function topBs(n = 15) {
+  const rows = Object.keys(bsMax).map((k) => {
+    const nu = bsNeutral && bsNeutral[k] !== undefined ? bsNeutral[k] : 0;
+    return { k, max: bsMax[k], nu, d: bsMax[k] - nu };
+  });
+  rows.sort((a, b) => b.d - a.d);
+  return rows.slice(0, n);
+}
+function topBsText() {
+  const rows = topBs();
+  if (!rows.length) return "(データなし)";
+  return rows.map((r, i) => `${String(i + 1).padStart(2)}. ${r.k.padEnd(22)} max=${r.max.toFixed(3)} neutral=${bsNeutral ? r.nu.toFixed(3) : "(未記録=0)"} diff=${r.d.toFixed(3)}`).join("\n");
+}
+
+// ---- guided gesture measurement ----
+const GEST_PHASES = [
+  { id: "N", label: "ニュートラル（無表情）" },
+  { id: "P", label: "頬をふくらませて" },
+  { id: "W", label: "唇をすぼめて（口笛の形）" },
+  { id: "C", label: "唇を閉じて強く結ぶ" },
+];
+const GEST_BS = ["cheekPuff", "mouthPucker", "mouthFunnel", "mouthPressLeft", "mouthPressRight", "mouthRollLower", "mouthRollUpper", "mouthClose", "jawOpen"];
+const GEST_SEC = 3;
+let gest = null, gestTimer = 0, gestTable = "";
+function gestSample(map, met) {
+  const a = gest.acc[gest.i];
+  a.n++;
+  const add = (k, v) => { if (!Number.isFinite(v)) return; a.sum[k] = (a.sum[k] || 0) + v; a.cnt[k] = (a.cnt[k] || 0) + 1; if (a.max[k] === undefined || v > a.max[k]) a.max[k] = v; };
+  if (map) for (const k in map) add(k, map[k]);
+  if (met) for (const k of MET_KEYS) add(k, met[k]);
+}
+function gestFinish() {
+  clearInterval(gestTimer); gestTimer = 0;
+  const acc = gest.acc; gest = null;
+  const mean = (a, k) => (a.cnt[k] ? a.sum[k] / a.cnt[k] : NaN);
+  // set neutral baseline from phase 0
+  if (acc[0].n > 0) {
+    const bn = {}; for (const k in acc[0].sum) if (!MET_KEYS.includes(k)) bn[k] = mean(acc[0], k);
+    bsNeutral = bn;
+    const nm = {}; let ok = true;
+    for (const k of MET_KEYS) { nm[k] = mean(acc[0], k); if (!Number.isFinite(nm[k])) ok = false; }
+    if (ok) setMetNeutral(nm);
+  }
+  const f = (v) => (Number.isFinite(v) ? v.toFixed(3) : "  -  ");
+  const L = [];
+  L.push(`ジェスチャー計測 (各${GEST_SEC}s, 値は mean/max。cheekW1,cheekW2,mouthW,lipGap は 中立mean に対する比)`);
+  L.push("サンプル数: " + acc.map((a, i) => `${GEST_PHASES[i].id}=${a.n}`).join(" "));
+  L.push("key".padEnd(16) + GEST_PHASES.map((p) => (p.id + " mean/max").padEnd(14)).join(""));
+  L.push("(N=中立 P=頬ふくらまし W=口笛 C=強く結ぶ)");
+  const keys = [...GEST_BS, ...MET_KEYS];
+  for (const k of keys) {
+    const isMet = MET_KEYS.includes(k);
+    const base = isMet ? mean(acc[0], k) : 1;
+    const cells = acc.map((a) => {
+      const m = mean(a, k) / base, mx = a.max[k] === undefined ? NaN : a.max[k] / base;
+      return `${f(m)}/${f(mx)}`.padEnd(14);
+    });
+    L.push(k.padEnd(16) + cells.join(""));
+  }
+  gestTable = L.join("\n");
+  $("gestMsg").textContent = "計測完了（ログ／結果コピーに出力）";
+  $("btnGest").disabled = false;
+  log("\n" + gestTable);
+}
+$("btnGest").onclick = () => {
+  if (!running || !faceLm) { log("カメラ開始かつ顔ONが必要です", true); return; }
+  if (gest) return;
+  gest = { i: 0, t0: performance.now(), acc: GEST_PHASES.map(() => ({ n: 0, sum: {}, cnt: {}, max: {} })) };
+  $("btnGest").disabled = true;
+  gestTable = "";
+  const upd = () => {
+    if (!gest) return;
+    let el = performance.now() - gest.t0;
+    if (el >= GEST_SEC * 1000) {
+      gest.i++;
+      gest.t0 = performance.now(); el = 0;
+      if (gest.i >= GEST_PHASES.length) { gestFinish(); return; }
+    }
+    $("gestMsg").textContent = `[${gest.i + 1}/${GEST_PHASES.length}] ${GEST_PHASES[gest.i].label} ${Math.max(1, Math.ceil((GEST_SEC * 1000 - el) / 1000))}`;
+  };
+  upd();
+  gestTimer = setInterval(upd, 100);
+  log("ジェスチャー計測開始");
 };
 let bsListBuilt = false, bsRows = {}, bsCheekSeen = null;
 let uiLast = 0;
@@ -443,7 +604,12 @@ function processFrame() {
         else stealthSince = 0;
       } else if (cp < 0.3) { stealthOn = false; stealthSince = 0; }
     }
-    lastFace = { cats, map, eu };
+    let met = null;
+    const flm = faceRes.faceLandmarks && faceRes.faceLandmarks[0];
+    if (flm) { met = faceMetrics(flm, w, h); if (met) updateMetrics(met); }
+    if (map) for (const k in map) { if (bsMax[k] === undefined || map[k] > bsMax[k]) bsMax[k] = map[k]; }
+    if (gest) gestSample(map, met);
+    lastFace = { cats, map, eu, met };
   } else if (faceLm) lastFace = { cats: null, map: null, eu: null };
   else lastFace = null;
   if (poseOut) {
@@ -480,6 +646,14 @@ function renderUI() {
   if (f && f.map && f.map.cheekPuff === undefined) $("faceBars").firstChild.querySelector("span").textContent = "cheekPuff なし";
   else if ($("faceBars").firstChild) $("faceBars").firstChild.querySelector("span").textContent = "cheekPuff";
   const sb = $("stealth"); sb.textContent = stealthOn ? "ON" : "OFF"; sb.className = "badge" + (stealthOn ? " on" : "");
+  const sb2 = $("stealth2"); sb2.textContent = stealth2On ? "ON" : "OFF"; sb2.className = "badge" + (stealth2On ? " on" : "");
+  for (const k of MET_KEYS) {
+    const e = metEls[k];
+    e.v.textContent = mCur ? mCur[k].toFixed(3) : "-";
+    e.r.textContent = mRatio ? fmt(mRatio[k], 3) : (mCur ? "(中立未記録)" : "-");
+    e.m.textContent = mMaxRatio[k] !== undefined ? mMaxRatio[k].toFixed(3) : "-";
+  }
+  $("topBs").textContent = topBsText();
   $("hPitch").textContent = f && f.eu ? fmt(f.eu.pitch) + "°" : "-";
   $("hYaw").textContent = f && f.eu ? fmt(f.eu.yaw) + "°" : "-";
   $("hRoll").textContent = f && f.eu ? fmt(f.eu.roll) + "°" : "-";
@@ -602,9 +776,15 @@ function summary() {
   L.push(`delegate: ${$("selDelegate").value} / pose model: ${$("selPose").value} / face: ${faceLm ? "ON" : "OFF"} / pose: ${poseLm ? "ON" : "OFF"}`);
   L.push(`映像: ${video.videoWidth}x${video.videoHeight} / ウィンドウ: ${orient()}`);
   L.push(`WebGPU: ${navigator.gpu ? "あり" : "なし"} / 負荷: ${gpuState ? "ON" : "OFF"}`);
+  L.push(`画面向き: ${screen.orientation && screen.orientation.type ? screen.orientation.type : "-"} / inner ${innerWidth}x${innerHeight} ${innerWidth >= innerHeight ? "landscape" : "portrait"}`);
+  L.push(`WebGPU負荷: ${gpuState ? "ON" : "OFF"} / WebGPU fps(直近)=${gpuState ? fmt(gpuFps) : "-"} / 平均=${tot.gpuN ? a(tot.gpuSum, tot.gpuN) : "-"}`);
   L.push(`平均(全期間): cam fps=${a(tot.camSum, tot.camN)} / face ms=${tot.faceN ? (tot.faceSum / tot.faceN).toFixed(1) : "-"} / pose ms=${tot.poseN ? (tot.poseSum / tot.poseN).toFixed(1) : "-"} / 処理 fps=${a(tot.procSum, tot.procN)}` + (tot.gpuN ? ` / WebGPU fps=${a(tot.gpuSum, tot.gpuN)}` : ""));
   L.push(`直近30: face ms=${fmt(faceMs.avg())} / pose ms=${fmt(poseMs.avg())}`);
   L.push(`cheekPuff: ${bsCheekSeen === false ? "出力に存在しない" : bsCheekSeen ? "存在" : "未取得"} / 最大値=${tot.cheekMax === null ? "-" : tot.cheekMax.toFixed(3)} / ステルス現在=${stealthOn ? "ON" : "OFF"}`);
+  L.push(`候補ステルス(cheekW1/中立 > ${parseFloat($("sldCw").value).toFixed(3)}): 現在=${stealth2On ? "ON" : "OFF"} / 中立${mNeutral ? "記録済み" : "未記録"}`);
+  L.push("ランドマーク指標 (現在値 / 比 / 最大比): " + MET_KEYS.map((k) => `${k}=${mCur ? mCur[k].toFixed(3) : "-"}/${mRatio ? fmt(mRatio[k], 3) : "-"}/${mMaxRatio[k] !== undefined ? mMaxRatio[k].toFixed(3) : "-"}`).join("  "));
+  L.push("ブレンドシェイプ 上位15 (max - 中立):\n" + topBsText());
+  L.push(gestTable ? gestTable : "ジェスチャー計測: 未実施");
   L.push(`肩 roll 範囲(deg): ${range(tot.rollMin, tot.rollMax)} / 頭 roll 範囲(deg): ${range(tot.hrollMin, tot.hrollMax)}`);
   L.push(`エラー(${errors.length}): ` + (errors.length ? "\n  " + errors.slice(-20).join("\n  ") : "なし"));
   return L.join("\n");
